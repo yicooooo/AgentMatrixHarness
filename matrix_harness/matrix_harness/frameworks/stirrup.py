@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from html import escape
@@ -11,6 +12,12 @@ from matrix_harness.core.files import collect_output_files
 from matrix_harness.guard import NoopGuardController, SemanticGuardController
 
 from .shared_runtime import normalize_finish_payload
+
+try:
+    from task_semantic_guard import DeliverableSpec, score_candidate_name
+except Exception:  # pragma: no cover - optional when semantic guard package is not on PYTHONPATH
+    DeliverableSpec = Any  # type: ignore[misc, assignment]
+    score_candidate_name = None  # type: ignore[assignment]
 
 LOGGER = logging.getLogger(__name__)
 
@@ -118,7 +125,7 @@ class StirrupAdapter:
                     if finalization_prompt:
                         messages.append(_user_message(finalization_prompt))
 
-                    messages, compaction_event = await _summarize_messages_for_model(session, messages)
+                    messages, compaction_event = await _summarize_messages_for_model(session, messages, run_metadata=run_metadata)
                     if compaction_event:
                         compaction_event["turn"] = turn
                         run_metadata.setdefault("_context_compaction", []).append(compaction_event)
@@ -136,6 +143,7 @@ class StirrupAdapter:
                     messages.extend([assistant_message, *tool_messages])
                     trajectory_records.extend(_messages_to_records([assistant_message, *tool_messages], turn=turn))
 
+                    generated_files = await _list_execution_workspace_files()
                     await guard.after_turn(
                         turn=turn,
                         assistant_text=_content_to_text(getattr(assistant_message, "content", "")),
@@ -157,7 +165,13 @@ class StirrupAdapter:
                                 "value": str(task_output_dir),
                                 "source": "runtime",
                                 "reason": "experiment task output directory",
-                            }
+                            },
+                            {
+                                "name": "env.generated_files",
+                                "value": generated_files,
+                                "source": "runtime",
+                                "reason": "execution workspace file listing after turn",
+                            },
                         ],
                         finish_attempt=_normalize_finish_attempt(finish_attempts),
                     )
@@ -168,7 +182,12 @@ class StirrupAdapter:
                         break
 
                 if finish_params is None:
-                    recovered_output_files = await _recover_candidate_output_files(session, task, task_output_dir)
+                    recovered_output_files = await _recover_candidate_output_files(
+                        session,
+                        task,
+                        task_output_dir,
+                        deliverables=guard.session.store.plan.deliverables,
+                    )
                     if recovered_output_files:
                         reason = "Recovered candidate deliverable after max turns without finish tool."
                         run_metadata.setdefault("_output_recovery", []).append(
@@ -598,22 +617,43 @@ def _finish_reason(finish_params: Any, recovered_output_files: list[str]) -> str
 
 def _build_finalization_prompt(task: TaskPackage, *, turn: int, max_turns: int) -> str | None:
     turns_remaining = max_turns - turn + 1
-    if turns_remaining not in {5, 3, 1}:
+    if turns_remaining > 10:
         return None
     expected = ", ".join(sorted(task.expected_output_stems))
     expected_line = f"Expected final deliverable hint: {expected}." if expected else "Use the final deliverable requested by the task."
+    urgency = "This is the last turn. Call finish now with existing final deliverable path(s)." if turns_remaining == 1 else "Do not spend this turn on broad debugging or content expansion."
     return (
         "<finalization_deadline>\n"
         f"You have {turns_remaining} turn(s) remaining before the experiment stops.\n"
         f"{expected_line}\n"
-        "If a final or near-final deliverable already exists, do not continue exploratory validation. "
-        "Rename/copy it to the required final filename if needed, then call the finish tool with that file path. "
-        "If no deliverable exists yet, create it now and call finish on the next assistant turn.\n"
+        f"{urgency}\n"
+        "Finalization phase is active: only generate/export/convert the required final file(s), "
+        "ensure the required basename and extension, verify the file(s) exist and are openable/listable, "
+        "then call the finish tool with exact relative path(s). "
+        "If a near-final deliverable exists, prefer renaming/copying/converting it over rebuilding content. "
+        "Defer non-blocking content refinements; a correct final file is higher priority than additional repair.\n"
         "</finalization_deadline>"
     )
 
 
-async def _recover_candidate_output_files(session: Any, task: TaskPackage, task_output_dir: Path) -> list[str]:
+async def _list_execution_workspace_files() -> list[str]:
+    exec_env = _get_session_exec_env()
+    if exec_env is None or not hasattr(exec_env, "list_files"):
+        return []
+    try:
+        return [str(path) for path in await exec_env.list_files("")]
+    except Exception as exc:
+        LOGGER.debug("Could not list execution workspace files: %s", exc)
+        return []
+
+
+async def _recover_candidate_output_files(
+    session: Any,
+    task: TaskPackage,
+    task_output_dir: Path,
+    *,
+    deliverables: list[DeliverableSpec] | None = None,
+) -> list[str]:
     exec_env = _get_session_exec_env()
     if exec_env is None or not hasattr(exec_env, "list_files") or not hasattr(exec_env, "save_output_files"):
         return []
@@ -622,7 +662,7 @@ async def _recover_candidate_output_files(session: Any, task: TaskPackage, task_
     except Exception as exc:
         LOGGER.debug("Could not list execution workspace for output recovery: %s", exc)
         return []
-    candidates = _rank_candidate_output_files(workspace_files, task)
+    candidates = _rank_candidate_output_files(workspace_files, task, deliverables=deliverables)
     if not candidates:
         return []
     try:
@@ -643,29 +683,46 @@ def _get_session_exec_env() -> Any | None:
     return getattr(state, "exec_env", None) if state else None
 
 
-def _rank_candidate_output_files(workspace_files: list[str], task: TaskPackage) -> list[str]:
+def _rank_candidate_output_files(
+    workspace_files: list[str],
+    task: TaskPackage,
+    *,
+    deliverables: list[DeliverableSpec] | None = None,
+) -> list[str]:
     input_names = {path.name for path in task.input_files}
+    candidates: list[tuple[int, str]] = []
+    if score_candidate_name is not None:
+        for path_text in workspace_files:
+            score = score_candidate_name(
+                path_text,
+                input_names=input_names,
+                expected_stems=task.expected_output_stems,
+                deliverables=deliverables,
+            )
+            if score is not None:
+                candidates.append((score, path_text))
+    else:
+        candidates = _legacy_rank_candidate_output_files(workspace_files, task, input_names=input_names)
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    if not candidates:
+        return []
+    best_score = candidates[0][0]
+    return [path for score, path in candidates if score == best_score and score > 0][:3]
+
+
+def _legacy_rank_candidate_output_files(
+    workspace_files: list[str],
+    task: TaskPackage,
+    *,
+    input_names: set[str],
+) -> list[tuple[int, str]]:
     deliverable_exts = {
-        ".xlsx",
-        ".xls",
-        ".xlsm",
-        ".docx",
-        ".pptx",
-        ".pdf",
-        ".csv",
-        ".txt",
-        ".md",
-        ".json",
-        ".zip",
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".ipynb",
-        ".py",
-        ".yaml",
-        ".yml",
+        ".xlsx", ".xls", ".xlsm", ".docx", ".pptx", ".pdf", ".csv", ".txt",
+        ".md", ".json", ".zip", ".png", ".jpg", ".jpeg", ".ipynb", ".py",
+        ".yaml", ".yml", ".wav", ".mp3",
     }
-    scratch_exts = {".py", ".json", ".txt", ".md", ".yaml", ".yml"}
+    scratch_exts = {".py", ".json", ".txt", ".md", ".yaml", ".yml", ".ipynb"}
     candidates: list[tuple[int, str]] = []
     for path_text in workspace_files:
         path = Path(path_text)
@@ -688,21 +745,17 @@ def _rank_candidate_output_files(workspace_files: list[str], task: TaskPackage) 
             score += 10
         if "reference" in stem or "scratch" in stem:
             score -= 40
-        if suffix in {".xlsx", ".xls", ".xlsm", ".docx", ".pptx", ".pdf"}:
+        if suffix in {".xlsx", ".xls", ".xlsm", ".docx", ".pptx", ".pdf", ".zip", ".wav", ".mp3"}:
             score += 8
         candidates.append((score, path_text))
-
-    candidates.sort(key=lambda item: (-item[0], item[1]))
-    if not candidates:
-        return []
-    best_score = candidates[0][0]
-    return [path for score, path in candidates if score == best_score and score > 0][:3]
+    return candidates
 
 
 async def _summarize_messages_for_model(
     session: Any,
     messages: list[Any],
     *,
+    run_metadata: dict[str, list[Any]] | None = None,
     char_threshold: int = 80_000,
     hard_budget: int = 100_000,
 ) -> tuple[list[Any], dict[str, Any] | None]:
@@ -710,7 +763,7 @@ async def _summarize_messages_for_model(
     if before_size <= char_threshold:
         return messages, None
     try:
-        summarized = await session.summarize_messages(messages)
+        summarized = await _call_stirrup_summarize_messages(session, messages, run_metadata=run_metadata)
         after_size = _estimate_messages_size(summarized)
         event = {
             "kind": "stirrup_summarize_messages",
@@ -735,6 +788,42 @@ async def _summarize_messages_for_model(
         fallback_event["kind"] = "hard_compact_after_stirrup_summary_failure"
         fallback_event["stirrup_error"] = str(exc)
         return fallback, fallback_event
+
+
+async def _call_stirrup_summarize_messages(
+    session: Any,
+    messages: list[Any],
+    *,
+    run_metadata: dict[str, list[Any]] | None,
+) -> list[Any]:
+    summarize = session.summarize_messages
+    try:
+        signature = inspect.signature(summarize)
+    except (TypeError, ValueError):
+        result = await summarize(messages)
+    else:
+        if "run_metadata_by_turn" in signature.parameters:
+            result = await summarize(messages, run_metadata_by_turn=run_metadata or {})
+        elif "run_metadata" in signature.parameters:
+            result = await summarize(messages, run_metadata=run_metadata or {})
+        else:
+            result = await summarize(messages)
+    return _normalize_stirrup_summarize_result(result)
+
+
+def _normalize_stirrup_summarize_result(result: Any) -> list[Any]:
+    if isinstance(result, tuple) and len(result) == 2:
+        _current_messages, summarized_messages = result
+        result = summarized_messages
+    if not isinstance(result, list):
+        raise TypeError(f"summarize_messages returned {type(result).__name__}, expected list of messages")
+    flattened: list[Any] = []
+    for item in result:
+        if isinstance(item, list):
+            flattened.extend(item)
+        else:
+            flattened.append(item)
+    return flattened
 
 
 def _compact_messages_for_model(messages: list[Any], *, char_budget: int, tail_budget: int) -> tuple[list[Any], dict[str, Any] | None]:

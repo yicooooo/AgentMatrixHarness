@@ -74,6 +74,11 @@ def _deliverable_from_dict(data: Mapping[str, Any]) -> DeliverableSpec:
         name=str(data.get("name", "")),
         format=str(data.get("format", "unknown")),
         constraints=[str(item) for item in data.get("constraints", [])],
+        expected_paths=[str(item) for item in data.get("expected_paths", [])],
+        required_extensions=[str(item) for item in data.get("required_extensions", [])],
+        required_elements=[str(item) for item in data.get("required_elements", [])],
+        key_fields=[str(item) for item in data.get("key_fields", [])],
+        negative_constraints=[str(item) for item in data.get("negative_constraints", [])],
     )
 
 

@@ -95,6 +95,7 @@ class SemanticStateStore:
             )
         return PlanArtifact(
             task_understanding=task.description,
+            deliverables=cls._infer_deliverables_from_task(task),
             phases=[
                 PlannedPhase(
                     name="task_analysis",
@@ -113,6 +114,62 @@ class SemanticStateStore:
             key_rules=rules,
             risk_flags=[],
         )
+
+    @classmethod
+    def _infer_deliverables_from_task(cls, task: TaskSpec) -> list[Any]:
+        from .schemas import DeliverableSpec
+
+        prompt = task.description or ""
+        extension_map = {
+            "xlsx": "excel_workbook",
+            "xls": "excel_workbook",
+            "xlsm": "excel_workbook",
+            "docx": "word_document",
+            "pdf": "pdf",
+            "pptx": "presentation",
+            "zip": "archive",
+            "csv": "csv",
+            "wav": "audio",
+            "mp3": "audio",
+            "png": "image",
+            "jpg": "image",
+            "jpeg": "image",
+        }
+        names: list[str] = []
+        for match in re.finditer(r"[A-Za-z0-9][A-Za-z0-9 _./()\-]{0,120}\.(xlsx|xlsm|xls|docx|pdf|pptx|zip|csv|wav|mp3|png|jpg|jpeg)", prompt, flags=re.IGNORECASE):
+            candidate = match.group(0).strip().strip("`\"'.,;:()[]{}")
+            candidate = re.sub(r"^(create|save|write|export|generate|produce|submit)\s+", "", candidate, flags=re.IGNORECASE)
+            if candidate and candidate not in names:
+                names.append(candidate)
+        if names:
+            return [
+                DeliverableSpec(
+                    name=name,
+                    format=extension_map.get(name.rsplit(".", 1)[-1].lower(), "unknown"),
+                    expected_paths=[name],
+                    required_extensions=["." + name.rsplit(".", 1)[-1].lower()],
+                )
+                for name in names[:6]
+            ]
+
+        lowered = prompt.lower()
+        inferred: list[DeliverableSpec] = []
+        keyword_specs = [
+            ("workbook", "excel_workbook", ".xlsx"),
+            ("spreadsheet", "excel_workbook", ".xlsx"),
+            ("excel", "excel_workbook", ".xlsx"),
+            ("docx", "word_document", ".docx"),
+            ("report", "document_or_pdf", ".pdf"),
+            ("pdf", "pdf", ".pdf"),
+            ("zip", "archive", ".zip"),
+            ("audio", "audio", ".wav"),
+            ("presentation", "presentation", ".pptx"),
+        ]
+        for keyword, fmt, ext in keyword_specs:
+            if keyword in lowered:
+                inferred.append(DeliverableSpec(name=fmt, format=fmt, required_extensions=[ext]))
+                break
+        return inferred
 
     def get_phase_for_turn(self, turn_index: int) -> tuple[PlannedPhase, int, int]:
         cursor = 0

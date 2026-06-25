@@ -83,6 +83,46 @@ class PromptRenderer:
             metadata={"turn": turn_index, "empty": False},
         )
 
+    def render_finalization_directive(
+        self,
+        store: SemanticStateStore,
+        *,
+        turn_index: int,
+        turns_remaining: int,
+    ) -> str:
+        deliverable_lines = []
+        for deliverable in store.plan.deliverables:
+            detail_parts = [f"name={deliverable.name or 'unspecified'}", f"format={deliverable.format}"]
+            if deliverable.expected_paths:
+                detail_parts.append("paths=" + ", ".join(deliverable.expected_paths[:3]))
+            if deliverable.required_extensions:
+                detail_parts.append("extensions=" + ", ".join(deliverable.required_extensions[:4]))
+            if deliverable.required_elements:
+                detail_parts.append("elements=" + "; ".join(deliverable.required_elements[:6]))
+            if deliverable.key_fields:
+                detail_parts.append("key_fields=" + "; ".join(deliverable.key_fields[:6]))
+            if deliverable.constraints:
+                detail_parts.append("constraints=" + "; ".join(deliverable.constraints[:4]))
+            if deliverable.negative_constraints:
+                detail_parts.append("must_not=" + "; ".join(deliverable.negative_constraints[:4]))
+            deliverable_lines.append(f"- {escape(' | '.join(detail_parts))}")
+        if not deliverable_lines:
+            deliverable_lines.append("- Use the final deliverable name, type, and constraints requested by the task prompt.")
+        return "\n".join(
+            [
+                "<semantic_finalization_gate>",
+                f"turn={turn_index}",
+                f"turns_remaining={turns_remaining}",
+                "Finalization phase is active. Do not start new content-level repair, broad refactoring, or exploratory validation.",
+                "Ignore any older pending repair request unless it directly blocks creating the final deliverable file.",
+                "Only do work needed to close the task: generate/export/convert the final file(s), ensure required basename and extension, verify files exist and can be opened/listed, then call finish with those exact relative paths.",
+                "If a near-final candidate exists, prefer renaming/copying/converting it over rebuilding content.",
+                "Expected deliverable(s):",
+                *deliverable_lines,
+                "</semantic_finalization_gate>",
+            ]
+        )
+
     def _render_protocol(self) -> str:
         return "\n".join(
             [

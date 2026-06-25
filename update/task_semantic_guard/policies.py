@@ -15,6 +15,11 @@ class GuardPolicy:
     auditor_frequency: AuditorFrequency = "every_turn"
     injection_mode: InjectionMode = "delta"
     checkpoint_every_n_turns: int | None = None
+    finalization_turns: int = 10
+    finalization_on_generated_deliverable: bool = True
+    suppress_repairs_during_finalization: bool = True
+    disable_auditor_during_finalization: bool = True
+    disable_extractor_during_finalization: bool = True
     max_rule_retries_per_phase: int = 3
     default_resolution_strategy: str = "targeted_repair"
     mark_affected_variables_stale_on_repair: bool = True

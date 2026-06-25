@@ -37,6 +37,11 @@ class DeliverableSpec:
     name: str
     format: str = "unknown"
     constraints: list[str] = field(default_factory=list)
+    expected_paths: list[str] = field(default_factory=list)
+    required_extensions: list[str] = field(default_factory=list)
+    required_elements: list[str] = field(default_factory=list)
+    key_fields: list[str] = field(default_factory=list)
+    negative_constraints: list[str] = field(default_factory=list)
 
 
 @dataclass

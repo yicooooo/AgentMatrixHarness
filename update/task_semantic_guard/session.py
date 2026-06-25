@@ -16,6 +16,7 @@ from .schemas import (
 )
 from .services import AuditorService, ExtractorService, FallbackPlanner, NoopAuditor, NoopExtractor, PlannerService
 from .state_store import SemanticStateStore
+from .validators import score_candidate_name
 
 
 class SemanticGuardSession:
@@ -83,6 +84,9 @@ class SemanticGuardSession:
 
     def before_turn(self, turn_index: int, *, force_checkpoint: bool = False) -> PromptPatch:
         self.store.snapshot_turn(turn_index)
+        in_finalization = self._is_finalization_phase(turn_index)
+        if in_finalization and self.policy.suppress_repairs_during_finalization:
+            self.store.clear_pending_prompt_items()
         current_phase, _used, _remaining = self.store.get_phase_for_turn(turn_index)
         phase_changed = self.last_prompt_phase is not None and current_phase.name != self.last_prompt_phase
         should_checkpoint = (
@@ -105,6 +109,8 @@ class SemanticGuardSession:
         self.last_prompt_phase = current_phase.name
         if patch.text:
             self.store.clear_pending_prompt_items()
+        if in_finalization:
+            patch = self._with_finalization_directive(patch, turn_index=turn_index)
         return patch
 
     async def after_turn(self, observation: TurnObservation) -> TurnResult:
@@ -166,6 +172,66 @@ class SemanticGuardSession:
         if audit_start_version != self.store.version:
             delta.to_version = self.store.version
         return TurnResult(state_delta=delta, decision=decision)
+
+    def _with_finalization_directive(self, patch: PromptPatch, *, turn_index: int) -> PromptPatch:
+        turns_remaining = max(0, self.task.max_turns - turn_index + 1)
+        directive = self.renderer.render_finalization_directive(
+            self.store,
+            turn_index=turn_index,
+            turns_remaining=turns_remaining,
+        )
+        text = "\n".join(part for part in (patch.text, directive) if part).strip()
+        return PromptPatch(
+            text=text,
+            from_version=patch.from_version,
+            to_version=patch.to_version,
+            checkpoint=patch.checkpoint,
+            metadata={**patch.metadata, "finalization_phase": True, "turns_remaining": turns_remaining},
+        )
+
+    def _is_finalization_phase(self, turn_index: int) -> bool:
+        turns_remaining = self.task.max_turns - turn_index + 1
+        deadline_active = (
+            self.policy.finalization_turns > 0
+            and self.task.max_turns > self.policy.finalization_turns
+            and turns_remaining <= self.policy.finalization_turns
+        )
+        if deadline_active:
+            return True
+        return self.policy.finalization_on_generated_deliverable and self._has_generated_deliverable_candidate()
+
+    def _has_generated_deliverable_candidate(self) -> bool:
+        generated_files = self._env_path_list("env.generated_files")
+        if not generated_files:
+            return False
+        uploaded_names = {str(path).split("/")[-1] for path in self.task.uploaded_files}
+        expected_stems = []
+        for deliverable in self.store.plan.deliverables:
+            expected_stems.extend([deliverable.name, *deliverable.expected_paths])
+        for path in generated_files:
+            if score_candidate_name(
+                str(path),
+                input_names=uploaded_names,
+                expected_stems=expected_stems,
+                deliverables=self.store.plan.deliverables,
+            ) is not None:
+                return True
+        return False
+
+    def _env_path_list(self, env_name: str) -> list[str]:
+        entry = self.store.state_dict.get(env_name)
+        if entry is None or entry.category != "env_state":
+            return []
+        import json
+        try:
+            parsed = json.loads(entry.value)
+        except json.JSONDecodeError:
+            parsed = entry.value
+        if isinstance(parsed, dict) and isinstance(parsed.get("paths"), list):
+            return [str(path) for path in parsed["paths"]]
+        if isinstance(parsed, list):
+            return [str(path) for path in parsed]
+        return []
 
     def export_state_json(self) -> str:
         return self.store.serialize_persistent_state()
@@ -272,6 +338,8 @@ class SemanticGuardSession:
         )
 
     def _should_run_extractor(self, turn_index: int, *, agent_was_silent: bool) -> bool:
+        if self._is_finalization_phase(turn_index) and self.policy.disable_extractor_during_finalization:
+            return False
         freq = self.policy.extractor_frequency
         if freq == "never":
             return False
@@ -284,6 +352,8 @@ class SemanticGuardSession:
         return False
 
     def _should_run_auditor(self, turn_index: int, *, changed_since: int) -> bool:
+        if self._is_finalization_phase(turn_index) and self.policy.disable_auditor_during_finalization:
+            return False
         freq = self.policy.auditor_frequency
         if freq == "never":
             return False

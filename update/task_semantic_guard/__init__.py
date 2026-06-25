@@ -48,6 +48,10 @@ __all__ = [
     "ExtractorService",
     "FallbackPlanner",
     "Finding",
+    "validate_file_path",
+    "score_candidate_name",
+    "FileValidationReport",
+    "FileValidationFinding",
     "FindingArtifact",
     "GuardPolicy",
     "LLMAuditor",
@@ -77,3 +81,5 @@ __all__ = [
     "save_store",
     "store_from_json",
 ]
+
+from .validators import FileValidationFinding, FileValidationReport, score_candidate_name, validate_file_path

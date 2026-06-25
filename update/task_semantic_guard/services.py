@@ -69,13 +69,17 @@ class LLMPlanner:
                 "You are a pre-run planner for a long-horizon task agent. "
                 "You can read only the user task and uploaded file names. "
                 "Return JSON with task_understanding, deliverables, phases, "
-                "total_turn_budget, key_rules, and risk_flags."
+                "total_turn_budget, key_rules, and risk_flags. For each deliverable, extract "
+                "the expected final filename/path, extension, required sheets/forms/sections/columns, "
+                "key fields/amounts/dates, and negative constraints when the task states them."
             ),
             user_prompt=(
                 f"Task description:\n{task.description}\n\n"
                 f"Uploaded files:\n{json.dumps(task.uploaded_files, ensure_ascii=True)}\n\n"
                 f"Maximum turns: {task.max_turns}\n"
-                "Use a minimal predictable variable set for each phase."
+                "Use a minimal predictable variable set for each phase. Make the deliverable contract "
+                "judge-visible: include exact output names/extensions, workbook sheets, PDF/forms, ZIP contents, "
+                "required columns/line items/fields, and any must-not conditions."
             ),
             schema_name="PlanArtifact",
         )
@@ -149,7 +153,12 @@ def _plan_from_mapping(payload: Mapping[str, Any]) -> PlanArtifact:
         DeliverableSpec(
             name=str(item.get("name", "")),
             format=str(item.get("format", "unknown")),
-            constraints=[str(value) for value in item.get("constraints", [])],
+            constraints=_string_list(item.get("constraints", [])),
+            expected_paths=_string_list(item.get("expected_paths", item.get("paths", []))),
+            required_extensions=_string_list(item.get("required_extensions", item.get("extensions", []))),
+            required_elements=_string_list(item.get("required_elements", item.get("required_sections", []))),
+            key_fields=_string_list(item.get("key_fields", [])),
+            negative_constraints=_string_list(item.get("negative_constraints", [])),
         )
         for item in payload.get("deliverables", [])
         if isinstance(item, Mapping)
@@ -173,6 +182,13 @@ def _plan_from_mapping(payload: Mapping[str, Any]) -> PlanArtifact:
         risk_flags=[str(value) for value in payload.get("risk_flags", [])],
     )
 
+
+def _string_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [str(item) for item in value if str(item).strip()]
+    if value is None:
+        return []
+    return [str(value)] if str(value).strip() else []
 
 def _semantic_variable_from_mapping(payload: Mapping[str, Any]) -> SemanticVariable:
     return SemanticVariable(

@@ -190,7 +190,7 @@ def aggregate_gdpval_scores(score_rows: list[dict[str, Any]]) -> dict[tuple[str,
         grades[key] = GDPValGrade(
             question_id=key[0],
             agent_name=key[1],
-            score=score,
+            score=max(score, 0.0),
             max_score=max_score,
             rubric_results=rubric_results,
         )

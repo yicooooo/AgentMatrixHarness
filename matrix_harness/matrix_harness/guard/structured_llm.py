@@ -7,7 +7,9 @@ from typing import Any, Mapping
 SCHEMA_HINTS = {
     "PlanArtifact": (
         '{"task_understanding": str, "deliverables": [{"name": str, "format": str, '
-        '"constraints": [str]}], "phases": [{"name": str, "goal": str, '
+        '"constraints": [str], "expected_paths": [str], "required_extensions": [str], '
+        '"required_elements": [str], "key_fields": [str], "negative_constraints": [str]}], '
+        '"phases": [{"name": str, "goal": str, '
         '"turn_budget": int, "variables_to_extract": [str]}], "total_turn_budget": int, '
         '"key_rules": [{"rule_id": str, "category": str, "text": str, '
         '"resolution_strategy": "targeted_repair|auto_patch|rollback|follow_rule"}], '

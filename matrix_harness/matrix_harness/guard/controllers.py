@@ -124,7 +124,7 @@ class SemanticGuardController(GuardController):
             runtime_signals=[
                 RuntimeSignal(
                     name=str(item.get("name")),
-                    value=str(item.get("value")),
+                    value=item.get("value"),
                     source=str(item.get("source", "runtime")),
                     reason=str(item.get("reason", "")),
                 )
